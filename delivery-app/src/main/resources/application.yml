@@ -1,0 +1,43 @@
+spring:
+  application:
+    name: delivery-app
+  datasource:
+    url: jdbc:postgresql://${DB_ENDPOINT:localhost:5432}/eats
+    username: ${DB_USERNAME:eats}
+    password: ${DB_PASSWORD:eats}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: ${DB_MAX_POOL_SIZE:2}
+      minimum-idle: ${DB_MIN_IDLE:0}
+      connection-timeout: ${DB_CONNECTION_TIMEOUT_MS:30000}
+      initialization-fail-timeout: ${DB_INIT_FAIL_TIMEOUT_MS:-1}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+
+server:
+  port: ${SERVER_PORT:8084}  # CFn: delivery-app ContainerPort=8084
+
+eats:
+  delivery:
+    max-concurrent-deliveries: ${COURIER_MAX_CONCURRENT_DELIVERIES:3}
+
+# AWS 設定 (ECS 環境変数から注入)
+# DB_ENDPOINT / DB_USERNAME / DB_PASSWORD: RDS 接続情報
+# CACHE_ENDPOINT: Redis 接続情報 (TODO: Spring Data Redis 設定)
+# CFn: DeliveryAppTaskDefinition > CommonBackendTaskRole
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  level:
+    com.nttdata.eats: INFO

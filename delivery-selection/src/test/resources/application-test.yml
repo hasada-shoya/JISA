@@ -1,0 +1,27 @@
+spring:
+  application:
+    name: delivery-selection-test
+  datasource:
+    url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE;MODE=PostgreSQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    database-platform: org.hibernate.dialect.H2Dialect
+    show-sql: false
+  sql:
+    init:
+      mode: always
+
+# テスト用ダミー設定（SQSポーラーの Bean 初期化を通すため）
+DELIVERY_SELECTION_QUEUE_URL: "http://localhost:4566/000000000000/test-delivery-selection.fifo"
+
+eats:
+  sqs:
+    poll-interval-ms: 99999999
+
+logging:
+  level:
+    com.nttdata.eats: DEBUG

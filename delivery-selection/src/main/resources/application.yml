@@ -1,0 +1,51 @@
+spring:
+  application:
+    name: delivery-selection
+  datasource:
+    url: jdbc:postgresql://${DB_ENDPOINT:localhost:5432}/eats
+    username: ${DB_USERNAME:eats}
+    password: ${DB_PASSWORD:eats}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: ${DB_MAX_POOL_SIZE:2}
+      minimum-idle: ${DB_MIN_IDLE:0}
+      connection-timeout: ${DB_CONNECTION_TIMEOUT_MS:30000}
+      initialization-fail-timeout: ${DB_INIT_FAIL_TIMEOUT_MS:-1}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+
+server:
+  port: ${SERVER_PORT:8081}  # CFn: delivery-selection ContainerPort=8081
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+# AWS 設定 (ECS 環境変数から注入)
+# DELIVERY_SELECTION_QUEUE_URL: SQS FIFO キュー URL (sqs:ReceiveMessage, sqs:DeleteMessage)
+# DB_ENDPOINT / DB_USERNAME / DB_PASSWORD: RDS 接続情報
+# CACHE_ENDPOINT: Redis 接続情報
+# AWS_REGION: AWS リージョン
+
+eats:
+  sqs:
+    poll-interval-ms: 5000  # SQSポーリング間隔 (ms)
+  delivery-selection:
+    max-pickup-distance-km: ${MAX_PICKUP_DISTANCE_KM:10.0}
+    courier-speed-km-per-hour: ${COURIER_SPEED_KM_PER_HOUR:20.0}
+    max-concurrent-deliveries: ${COURIER_MAX_CONCURRENT_DELIVERIES:3}
+    max-pending-candidates: ${COURIER_MAX_PENDING_CANDIDATES:3}
+    # 固定基準位置を使う現行処理では未使用。将来の動的位置対応用に予約する。
+    courier-location-max-age: ${COURIER_LOCATION_MAX_AGE:PT1H}
+
+logging:
+  level:
+    com.nttdata.eats: INFO

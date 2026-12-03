@@ -1,0 +1,29 @@
+spring:
+  application:
+    name: inquiry-ai
+
+server:
+  port: ${SERVER_PORT:8082}  # CFn: inquiry-ai ContainerPort=8082
+
+# AWS 設定 (ECS 環境変数から注入)
+# BEDROCK_MODEL_ID: Bedrock モデル ID (default: amazon.nova-lite-v1:0)
+#   cfn-template.yaml: InquiryAiTaskDefinition > Environment > BEDROCK_MODEL_ID
+#   IAM: AiBackendTaskRole - bedrock:InvokeModel
+#   VPCE: BedrockVpce (cfn-template.yaml lines 342-366)
+# ORDER_INFO_BASE_URL: order-info 照会先ベースURL
+#   cfn-template.yaml: InquiryAiTaskDefinition > Environment > ORDER_INFO_BASE_URL
+# AWS_REGION: AWS リージョン
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  level:
+    com.nttdata.eats: INFO
