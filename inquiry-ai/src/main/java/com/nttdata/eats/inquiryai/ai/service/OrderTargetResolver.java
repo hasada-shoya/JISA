@@ -1,14 +1,17 @@
 package com.nttdata.eats.inquiryai.ai.service;
 
+import com.nttdata.eats.inquiryai.ai.dto.InquiryConversationContext;
+import com.nttdata.eats.inquiryai.ai.dto.InquiryIntent;
+import com.nttdata.eats.inquiryai.ai.dto.InquiryOrderCandidate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import software.amazon.awssdk.core.document.Document;
-
-import com.nttdata.eats.inquiryai.ai.dto.InquiryConversationContext;
-import com.nttdata.eats.inquiryai.ai.dto.InquiryIntent;
-import com.nttdata.eats.inquiryai.ai.dto.InquiryOrderCandidate;
 
 /** 質問文と前ターン状態から対象注文を決定的に解決する。 */
 final class OrderTargetResolver {
@@ -17,6 +20,11 @@ final class OrderTargetResolver {
             "(?:ORD-\\d{8}-\\d{3}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}"
                     + "-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})");
     private static final Pattern CANDIDATE_NUMBER = Pattern.compile("(?:上の)?(10|[1-9])件目");
+    private static final Pattern DATE_TIME = Pattern.compile(
+            "(?:(\\d{4})[年/])?(\\d{1,2})[月/](\\d{1,2})日?\\s*"
+                    + "(\\d{1,2})(?:時|:)(\\d{2})(?:(?:分|:)(\\d{2})秒?)?");
+    private static final Pattern TIME_ONLY = Pattern.compile(
+            "(?<!\\d)(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?!\\d)");
 
     Resolution resolve(
             String question,
@@ -40,6 +48,11 @@ final class OrderTargetResolver {
             return new Resolution(context.resolvedOrderId(), candidates, intent, "reference_word");
         }
 
+        Optional<String> dateTime = resolveDateTime(question, candidates);
+        if (dateTime.isPresent()) {
+            return new Resolution(dateTime.get(), candidates, intent, "ordered_at");
+        }
+
         if ((isLatestQuestion(question) || isRecentDetailQuestion(question)) && !candidates.isEmpty()) {
             return new Resolution(candidates.getFirst().orderId(), candidates, intent, "latest");
         }
@@ -53,7 +66,7 @@ final class OrderTargetResolver {
     private Optional<String> resolveExplicitOrderId(String question, String explicitOrderId) {
         Matcher matcher = ORDER_ID.matcher(question);
         if (matcher.find()) {
-            return Optional.of(matcher.group());
+            return matcher.find() ? Optional.empty() : Optional.of(matcher.group());
         }
         if (explicitOrderId != null && !explicitOrderId.isBlank()) {
             return Optional.of(explicitOrderId);
@@ -98,6 +111,87 @@ final class OrderTargetResolver {
         return Optional.of(context.candidates().get(index).orderId());
     }
 
+    private Optional<String> resolveDateTime(
+            String question, List<InquiryOrderCandidate> candidates) {
+        Matcher matcher = DATE_TIME.matcher(question);
+        if (!matcher.find()) {
+            return resolveTimeOnly(question, candidates);
+        }
+        Integer year = matcher.group(1) == null ? null : Integer.valueOf(matcher.group(1));
+        int month = Integer.parseInt(matcher.group(2));
+        int day = Integer.parseInt(matcher.group(3));
+        int hour = Integer.parseInt(matcher.group(4));
+        int minute = Integer.parseInt(matcher.group(5));
+        Integer second = matcher.group(6) == null ? null : Integer.valueOf(matcher.group(6));
+        List<String> matches = candidates.stream()
+                .filter(candidate -> matchesDateTime(
+                        candidate.orderedAt(), year, month, day, hour, minute, second))
+                .map(InquiryOrderCandidate::orderId)
+                .toList();
+        return matches.size() == 1 ? Optional.of(matches.getFirst()) : Optional.empty();
+    }
+
+    private Optional<String> resolveTimeOnly(
+            String question, List<InquiryOrderCandidate> candidates) {
+        Matcher matcher = TIME_ONLY.matcher(question);
+        if (!matcher.find()) {
+            return Optional.empty();
+        }
+        int hour = Integer.parseInt(matcher.group(1));
+        int minute = Integer.parseInt(matcher.group(2));
+        Integer second = matcher.group(3) == null ? null : Integer.valueOf(matcher.group(3));
+        List<String> matches = candidates.stream()
+                .filter(candidate -> matchesTime(candidate.orderedAt(), hour, minute, second))
+                .map(InquiryOrderCandidate::orderId)
+                .toList();
+        return matches.size() == 1 ? Optional.of(matches.getFirst()) : Optional.empty();
+    }
+
+    private boolean matchesTime(String value, int hour, int minute, Integer second) {
+        return matchesDateTime(value, null, month(value), day(value), hour, minute, second);
+    }
+
+    private int month(String value) {
+        return parseLocalDateTime(value).map(LocalDateTime::getMonthValue).orElse(-1);
+    }
+
+    private int day(String value) {
+        return parseLocalDateTime(value).map(LocalDateTime::getDayOfMonth).orElse(-1);
+    }
+
+    private boolean matchesDateTime(
+            String value,
+            Integer year,
+            int month,
+            int day,
+            int hour,
+            int minute,
+            Integer second) {
+        Optional<LocalDateTime> parsed = parseLocalDateTime(value);
+        if (parsed.isEmpty()) {
+            return false;
+        }
+        LocalDateTime orderedAt = parsed.get();
+        return (year == null || orderedAt.getYear() == year)
+                && orderedAt.getMonthValue() == month
+                && orderedAt.getDayOfMonth() == day
+                && orderedAt.getHour() == hour
+                && orderedAt.getMinute() == minute
+                && (second == null || orderedAt.getSecond() == second);
+    }
+
+    private Optional<LocalDateTime> parseLocalDateTime(String value) {
+        try {
+            return Optional.of(OffsetDateTime.parse(value).toLocalDateTime());
+        } catch (DateTimeParseException ignored) {
+            try {
+                return Optional.of(LocalDateTime.parse(value));
+            } catch (DateTimeParseException invalidDateTime) {
+                return Optional.empty();
+            }
+        }
+    }
+
     private List<InquiryOrderCandidate> candidates(Document recentOrders) {
         if (recentOrders == null || !recentOrders.isMap()) {
             return List.of();
@@ -106,7 +200,7 @@ final class OrderTargetResolver {
         if (orders == null || !orders.isList()) {
             return List.of();
         }
-        List<InquiryOrderCandidate> candidates = new java.util.ArrayList<>();
+        List<InquiryOrderCandidate> candidates = new ArrayList<>();
         for (Document order : orders.asList()) {
             if (!order.isMap()) {
                 continue;
@@ -123,17 +217,7 @@ final class OrderTargetResolver {
     }
 
     private boolean isValidDateTime(String value) {
-        try {
-            java.time.OffsetDateTime.parse(value);
-            return true;
-        } catch (java.time.format.DateTimeParseException ignored) {
-            try {
-                java.time.LocalDateTime.parse(value);
-                return true;
-            } catch (java.time.format.DateTimeParseException invalidDateTime) {
-                return false;
-            }
-        }
+        return parseLocalDateTime(value).isPresent();
     }
 
     private InquiryIntent resolveIntent(String question, InquiryConversationContext context) {
