@@ -40,6 +40,9 @@ public class DefaultInquiryAiService implements InquiryAiService {
     private static final String MSG_AI_002 = "MSG-AI-002";
     private static final String MSG_AI_003 = "MSG-AI-003";
     private static final String SAFE_FALLBACK = "申し訳ございません。現在サポート対応中です。";
+    private static final String TOOL_RECENT_ORDERS = "get_my_recent_orders";
+    private static final String TOOL_ORDER_DETAIL = "get_order_detail";
+    private static final String TOOL_ESCALATE = "escalate_to_human";
     private static final List<String> ABNORMAL_STOP_REASONS = List.of(
             "content_filtered", "guardrail_intervened", "max_tokens");
 
@@ -78,13 +81,19 @@ public class DefaultInquiryAiService implements InquiryAiService {
 
     @Override
     public InquiryResponse ask(InquiryRequest request, String authorizationHeader) {
-        log.info("context resolvedOrderId={}", request.context() == null ? null : request.context().resolvedOrderId());
-
         long startNanos = System.nanoTime();
         String traceId = UUID.randomUUID().toString();
         boolean prohibited = inputGuardService.isProhibited(request.question());
-        log.info("event=inquiry_request traceId={} screeningResult={} inputLength={}",
-                traceId, prohibited ? "blocked" : "allowed", request.question().length());
+        int candidateCount = request.context() == null || request.context().candidates() == null
+                ? 0
+                : request.context().candidates().size();
+        log.info("event=inquiry_request traceId={} screeningResult={} inputLength={} contextPresent={} candidateCount={} resolvedOrderPresent={}",
+                traceId,
+                prohibited ? "blocked" : "allowed",
+                request.question().length(),
+                request.context() != null,
+                candidateCount,
+                request.context() != null && request.context().resolvedOrderId() != null);
 
         if (prohibited) {
             AiInquiryException exception = new AiInquiryException(
@@ -165,11 +174,29 @@ public class DefaultInquiryAiService implements InquiryAiService {
                 .map(toolUse -> ContentBlock.fromToolResult(ToolResultBlock.builder()
                         .toolUseId(toolUse.toolUseId())
                         .content(ToolResultContentBlock.builder()
-                                .json(executeTool(toolUse, authorizationHeader, traceId, toolContext))
+                                .json(executeToolSafely(toolUse, authorizationHeader, traceId, toolContext))
                                 .build())
                         .build()))
                 .toList();
         return Message.builder().role(ConversationRole.USER).content(results).build();
+    }
+
+    private Document executeToolSafely(
+            ToolUseBlock toolUse,
+            String authorizationHeader,
+            String traceId,
+            ToolExecutionContext toolContext) {
+        try {
+            return executeTool(toolUse, authorizationHeader, traceId, toolContext);
+        } catch (IllegalArgumentException exception) {
+            log.warn("event=invalid_tool_input traceId={} tool={} message={}",
+                    traceId, toolUse.name(), exception.getMessage());
+            return toolError("ツール引数が不正です。必要な項目を確認して再実行してください。");
+        } catch (Exception exception) {
+            log.warn("event=tool_execution_failed traceId={} tool={}",
+                    traceId, toolUse.name(), exception);
+            return toolError("ツールの実行に失敗しました。");
+        }
     }
 
     private Document executeTool(
@@ -179,20 +206,20 @@ public class DefaultInquiryAiService implements InquiryAiService {
             ToolExecutionContext toolContext) {
         log.info("event=tool_execute traceId={} tool={}", traceId, toolUse.name());
         return switch (toolUse.name()) {
-            case "get_my_recent_orders" -> {
-                log.info("tool={} selectedOrderId={}", toolUse.name(), toolContext.selectedOrderId());
+            case TOOL_RECENT_ORDERS -> {
+                log.info("event=tool_target traceId={} tool={} selectedOrderPresent={}",
+                        traceId, toolUse.name(), toolContext.selectedOrderId() != null);
                 yield getRecentOrders(toolUse.input(), authorizationHeader, toolContext);
             }
-            case "get_order_detail" -> {
-                log.info("tool={} selectedOrderId={}", toolUse.name(), toolContext.selectedOrderId());
+            case TOOL_ORDER_DETAIL -> {
+                log.info("event=tool_target traceId={} tool={} selectedOrderPresent={}",
+                        traceId, toolUse.name(), toolContext.selectedOrderId() != null);
                 yield getOrderStatus(toolUse.input(), authorizationHeader, toolContext);
             }
-            case "escalate_to_human" -> toolContext.canEscalate()
+            case TOOL_ESCALATE -> toolContext.canEscalate()
                     ? escalate(toolUse.input(), traceId)
                     : toolError("対象注文の確定後に実データ取得が失敗した場合だけ人手確認を受け付けます。");
-            default -> Document.fromMap(Map.of(
-                    "status", Document.fromString("error"),
-                    "message", Document.fromString("未対応のツールです。")));
+            default -> toolError("未対応のツールです。");
         };
     }
 
@@ -275,13 +302,6 @@ public class DefaultInquiryAiService implements InquiryAiService {
             question = request.question();
             explicitOrderId = request.orderId();
             incomingContext = request.context();
-            log.info("question={}", request.question());
-            log.info("incomingContext={}", incomingContext);
-            if (incomingContext != null) {
-                log.info("candidateCount={}", incomingContext.candidates() == null
-                        ? null
-                        : incomingContext.candidates().size());
-            }
             resolution = resolver.resolve(question, explicitOrderId, incomingContext, null);
             selectedOrderId = resolution.orderId();
         }
@@ -300,12 +320,14 @@ public class DefaultInquiryAiService implements InquiryAiService {
         }
 
         private void recordRetrievalResult(Document result) {
-            retrievalFailed = result == null
-                    || !result.isMap()
-                    || result.asMap().isEmpty()
-                    || result.asMap().containsKey("message")
-                            && result.asMap().containsKey("status")
-                            && "error".equals(result.asMap().get("status").asString());
+            if (result == null || !result.isMap()) {
+                retrievalFailed = true;
+                return;
+            }
+            Document status = result.asMap().get("status");
+            retrievalFailed = status != null
+                    && status.isString()
+                    && "error".equals(status.asString());
         }
 
         private boolean canEscalate() {
