@@ -1,0 +1,62 @@
+spring:
+  application:
+    name: order-info
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://${DB_ENDPOINT:localhost:5432}/eats}
+    username: ${DB_USERNAME:eats}
+    password: ${DB_PASSWORD:eats}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    database-platform: org.hibernate.dialect.PostgreSQLDialect
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+  # ローカル H2 使用時は application-local.yml で上書き
+
+server:
+  port: ${SERVER_PORT:8080}  # CFn: order-info ContainerPort=8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  health:
+    redis:
+      enabled: false
+
+# AWS 設定 (ECS 環境変数から注入)
+# DELIVERY_SELECTION_QUEUE_URL: SQS FIFO キュー URL
+# COGNITO_USER_POOL_ID: Cognito ユーザープール ID（ユーザー情報参照用）
+# DB_ENDPOINT / DB_USERNAME / DB_PASSWORD: RDS 接続情報
+# CACHE_ENDPOINT: Redis 接続情報（ElastiCache, host または host:port）
+# SAGEMAKER_ENDPOINT_NAME: SageMaker エンドポイント名 (REQ-003)
+# PRODUCT_IMAGES_BUCKET: 商品画像格納 S3 バケット名
+# PRODUCT_IMAGES_PREFIX: 商品画像格納プレフィックス（例: products）
+# PRODUCT_IMAGES_URL_EXPIRY_SECONDS: 署名付きURL有効期限（秒）
+# AWS_REGION: AWS リージョン（デフォルト: ap-northeast-1）
+
+eats:
+  security:
+    cors:
+      allowed-origins: "*"
+  cognito:
+    user-pool-id: ${COGNITO_USER_POOL_ID:}
+  sagemaker:
+    endpoint-name: ${SAGEMAKER_ENDPOINT_NAME:}
+    invoke-timeout-ms: ${SAGEMAKER_INVOKE_TIMEOUT_MS:90000}
+    aws-region: ${AWS_REGION:ap-northeast-1}
+  sqs:
+    outbox-poll-interval-ms: ${DELIVERY_SELECTION_OUTBOX_POLL_INTERVAL_MS:5000}
+
+logging:
+  level:
+    root: INFO
+    com.nttdata.eats: INFO
+    org.apache.hc.client5.http.headers: OFF
+    org.apache.hc.client5.http.wire: OFF
+    software.amazon.awssdk.request: OFF
