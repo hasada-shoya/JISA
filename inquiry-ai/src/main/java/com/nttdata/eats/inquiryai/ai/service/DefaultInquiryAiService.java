@@ -7,7 +7,6 @@ import com.nttdata.eats.inquiryai.ai.exception.AiInquiryException;
 import com.nttdata.eats.inquiryai.bedrock.BedrockClient;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -48,6 +47,7 @@ public class DefaultInquiryAiService implements InquiryAiService {
     private final BedrockClient bedrockClient;
     private final InputGuardService inputGuardService;
     private final OrderInfoClient orderInfoClient;
+    private final DelayReasonResolver delayReasonResolver = new DelayReasonResolver();
     private final FinalAnswerGuard finalAnswerGuard = new FinalAnswerGuard();
     private final int invokeTimeoutSeconds;
     private final int requestTimeoutSeconds;
@@ -78,13 +78,7 @@ public class DefaultInquiryAiService implements InquiryAiService {
 
     @Override
     public InquiryResponse ask(InquiryRequest request, String authorizationHeader) {
-
-        log.info(
-            "context resolvedOrderId={}", 
-            request.context() == null 
-                ? null 
-                : request.context().resolvedOrderId());
-
+        log.info("context resolvedOrderId={}", request.context() == null ? null : request.context().resolvedOrderId());
 
         long startNanos = System.nanoTime();
         String traceId = UUID.randomUUID().toString();
@@ -129,8 +123,7 @@ public class DefaultInquiryAiService implements InquiryAiService {
                         log.warn("event=final_answer_guard traceId={} retryCount={}",
                                 traceId, answerRetryUsed ? 1 : 0);
                         if (answerRetryUsed || round == maxToolRounds) {
-                            return new InquiryResponse(
-                                    MSG_AI_003, SAFE_FALLBACK, toolContext.toContext());
+                            return new InquiryResponse(MSG_AI_003, SAFE_FALLBACK, toolContext.toContext());
                         }
                         answerRetryUsed = true;
                         messages.add(Message.builder()
@@ -145,7 +138,7 @@ public class DefaultInquiryAiService implements InquiryAiService {
                     return new InquiryResponse(MSG_AI_003, turn.text(), toolContext.toContext());
                 }
                 messages.add(buildToolResultMessage(
-                    turn.toolUses(), authorizationHeader, traceId, toolContext));
+                        turn.toolUses(), authorizationHeader, traceId, toolContext));
             }
 
             log.warn("event=tool_loop_limit traceId={} maxToolRounds={}", traceId, maxToolRounds);
@@ -172,8 +165,7 @@ public class DefaultInquiryAiService implements InquiryAiService {
                 .map(toolUse -> ContentBlock.fromToolResult(ToolResultBlock.builder()
                         .toolUseId(toolUse.toolUseId())
                         .content(ToolResultContentBlock.builder()
-                                .json(executeTool(
-                                    toolUse, authorizationHeader, traceId, toolContext))
+                                .json(executeTool(toolUse, authorizationHeader, traceId, toolContext))
                                 .build())
                         .build()))
                 .toList();
@@ -187,38 +179,17 @@ public class DefaultInquiryAiService implements InquiryAiService {
             ToolExecutionContext toolContext) {
         log.info("event=tool_execute traceId={} tool={}", traceId, toolUse.name());
         return switch (toolUse.name()) {
-            // case "get_my_recent_orders" -> getRecentOrders(
-            //     toolUse.input(), authorizationHeader, toolContext);
             case "get_my_recent_orders" -> {
-
-                log.info(
-                    "tool={} selectedOrderId={}",
-                    toolUse.name(),
-                    toolContext.selectedOrderId());
-
-                
-                yield getRecentOrders(
-                    toolUse.input(),
-                    authorizationHeader,
-                    toolContext);
+                log.info("tool={} selectedOrderId={}", toolUse.name(), toolContext.selectedOrderId());
+                yield getRecentOrders(toolUse.input(), authorizationHeader, toolContext);
             }
-            // case "get_order_detail" -> getOrderStatus(
-            //     toolUse.input(), authorizationHeader, toolContext);
             case "get_order_detail" -> {
-
-                log.info(
-                    "tool={} selectedOrderId={}",
-                    toolUse.name(),
-                    toolContext.selectedOrderId());
-
-                yield getOrderStatus(
-                    toolUse.input(),
-                    authorizationHeader,
-                    toolContext);
+                log.info("tool={} selectedOrderId={}", toolUse.name(), toolContext.selectedOrderId());
+                yield getOrderStatus(toolUse.input(), authorizationHeader, toolContext);
             }
             case "escalate_to_human" -> toolContext.canEscalate()
-                ? escalate(toolUse.input(), traceId)
-                : toolError("対象注文の確定後に実データ取得が失敗した場合だけ人手確認を受け付けます。");
+                    ? escalate(toolUse.input(), traceId)
+                    : toolError("対象注文の確定後に実データ取得が失敗した場合だけ人手確認を受け付けます。");
             default -> Document.fromMap(Map.of(
                     "status", Document.fromString("error"),
                     "message", Document.fromString("未対応のツールです。")));
@@ -238,111 +209,6 @@ public class DefaultInquiryAiService implements InquiryAiService {
         return result;
     }
 
-
-
-
-    private Document appendDelayReason(Document result) {
-
-        if (result == null || !result.isMap()) {
-            return result;
-        }
-
-        Map<String, Document> map =
-                new LinkedHashMap<>(result.asMap());
-
-        String status = map.containsKey("status")
-                ? map.get("status").asString()
-                : null;
-
-        String delayReason = null;
-
-        if ("STORE_ACCEPTED".equals(status)) {
-            delayReason = "店舗混雑により処理が遅れています。";
-        } else if ("READY_FOR_PICKUP".equals(status)) {
-            delayReason = "配達員の割り当て待ちです。";
-        } else if ("DELIVERING".equals(status)) {
-            delayReason = "交通状況等の影響で遅延しています。";
-        }
-
-        if (delayReason != null) {
-            map.put(
-                    "delayReason",
-                    Document.fromString(delayReason));
-        }
-
-        return Document.fromMap(map);
-    }
-
-        private String estimateDelayReason(
-        String status,
-        String orderedAt) {
-
-        if (status == null) {
-            return null;
-        }
-
-        long elapsedMinutes = 0;
-
-        try {
-
-            if (orderedAt != null) {
-
-                elapsedMinutes =
-                        java.time.Duration.between(
-                                java.time.OffsetDateTime.parse(orderedAt),
-                                java.time.OffsetDateTime.now())
-                                .toMinutes();
-            }
-
-        } catch (Exception ignored) {
-        }
-
-        switch (status) {
-
-            case "STORE_ACCEPTED":
-
-                if (elapsedMinutes >= 30) {
-                    return "店舗が混雑しており受付処理が通常より長引いています。";
-                }
-
-                break;
-
-            case "READY_FOR_PICKUP":
-
-                if (elapsedMinutes >= 20) {
-                    return "配達員の割り当て待ちにより出発が遅れています。";
-                }
-
-                break;
-
-            case "DELIVERING":
-
-                if (elapsedMinutes >= 60) {
-                    return "交通状況や配送状況の影響により到着が遅れています。";
-                }
-
-                break;
-
-            default:
-                break;
-        }
-
-        return null;
-    }
-
-    private String readString(
-        Map<String, Document> map,
-        String key) {
-
-        Document value = map.get(key);
-
-        if (value == null || !value.isString()) {
-            return null;
-        }
-
-        return value.asString();
-    }
-
     private Document getOrderStatus(
             Document input,
             String authorizationHeader,
@@ -355,12 +221,10 @@ public class DefaultInquiryAiService implements InquiryAiService {
             return orderSelectionRequired();
         }
         Document result = sanitize(orderInfoClient.getOrderStatus(orderId, authorizationHeader));
-        result = appendDelayReason(result);
+        result = delayReasonResolver.addDelayReason(result);
         toolContext.recordRetrievalResult(result);
         return result;
     }
-
-
 
     private Document sanitize(Document result) {
         return inputGuardService.sanitizeUntrustedToolResult(result);
@@ -399,7 +263,6 @@ public class DefaultInquiryAiService implements InquiryAiService {
     }
 
     private static final class ToolExecutionContext {
-
         private final String question;
         private final String explicitOrderId;
         private final InquiryConversationContext incomingContext;
@@ -408,59 +271,32 @@ public class DefaultInquiryAiService implements InquiryAiService {
         private OrderTargetResolver.Resolution resolution;
         private boolean retrievalFailed;
 
-        // private ToolExecutionContext(InquiryRequest request) {
-        //     question = request.question();
-        //     explicitOrderId = request.orderId();
-        //     incomingContext = request.context();
-        //     resolution = resolver.resolve(question, explicitOrderId, incomingContext, null);
-        //     selectedOrderId = resolution.orderId();
-        // }
-
-
         private ToolExecutionContext(InquiryRequest request) {
             question = request.question();
             explicitOrderId = request.orderId();
             incomingContext = request.context();
-
-
             log.info("question={}", request.question());
-
             log.info("incomingContext={}", incomingContext);
-
             if (incomingContext != null) {
-                log.info(
-                    "candidateCount={}",
-                    incomingContext.candidates() == null
+                log.info("candidateCount={}", incomingContext.candidates() == null
                         ? null
                         : incomingContext.candidates().size());
             }
-
-
-
-            resolution = resolver.resolve(
-                question,
-                explicitOrderId,
-                incomingContext,
-                null);
-
+            resolution = resolver.resolve(question, explicitOrderId, incomingContext, null);
             selectedOrderId = resolution.orderId();
         }
-
 
         private void registerRecentOrders(Document result) {
             resolution = resolver.resolve(question, explicitOrderId, incomingContext, result);
             selectedOrderId = resolution.orderId();
         }
 
-
         private String selectedOrderId() {
-           return selectedOrderId;
+            return selectedOrderId;
         }
 
-
         private boolean permits(String orderId) {
-            return selectedOrderId != null
-                    && selectedOrderId.equals(orderId);
+            return selectedOrderId != null && selectedOrderId.equals(orderId);
         }
 
         private void recordRetrievalResult(Document result) {
@@ -471,7 +307,7 @@ public class DefaultInquiryAiService implements InquiryAiService {
                             && result.asMap().containsKey("status")
                             && "error".equals(result.asMap().get("status").asString());
         }
-        
+
         private boolean canEscalate() {
             return selectedOrderId != null && retrievalFailed;
         }
@@ -490,81 +326,27 @@ public class DefaultInquiryAiService implements InquiryAiService {
         }
     }
 
-    // private String buildUserMessage(InquiryRequest request) {
-    //     if (request.orderId() == null || request.orderId().isBlank()) {
-    //         return request.question();
-    //     }
-    //     return "対象注文ID: " + request.orderId() + "\n問い合わせ: " + request.question();
-    // }
-
-    // private String buildUserMessage(InquiryRequest request) {
-
-    //     StringBuilder sb = new StringBuilder();
-
-    //     InquiryConversationContext context =request.context();
-
-    //     if (context != null && context.resolvedOrderId() != null) {
-    //         sb.append("前回特定済み注文ID: ")
-    //         .append(context.resolvedOrderId())
-    //         .append("\n");
-    //     }
-
-    //     if (request.orderId() != null && !request.orderId().isBlank()) {
-    //         sb.append("対象注文ID: ")
-    //         .append(request.orderId())
-    //         .append("\n");
-    //     }
-
-    //     sb.append("問い合わせ: ")
-    //     .append(request.question());
-
-    //     return sb.toString();
-    // }
-
     private String buildUserMessage(InquiryRequest request) {
-
         StringBuilder sb = new StringBuilder();
-
         InquiryConversationContext context = request.context();
 
         if (context != null) {
-
             if (context.resolvedOrderId() != null) {
-                sb.append("確定済み注文ID: ")
-                .append(context.resolvedOrderId())
-                .append("\n");
+                sb.append("確定済み注文ID: ").append(context.resolvedOrderId()).append("\n");
             }
-
             if (context.lastIntent() != null) {
-                sb.append("前回問い合わせ種別: ")
-                .append(context.lastIntent())
-                .append("\n");
+                sb.append("前回問い合わせ種別: ").append(context.lastIntent()).append("\n");
             }
-
             if (request.question().matches("^\\d+$")) {
-
-                sb.append(
-                    "利用者は前回提示した注文候補の番号を選択しています。")
-                .append("\n");
-
-                sb.append(
-                    "これは新しい問い合わせではありません。")
-                .append("\n");
-
-                sb.append(
-                    "選択された注文について処理を続行してください。")
-                .append("\n");
+                sb.append("利用者は前回提示した注文候補の番号を選択しています。\n");
+                sb.append("これは新しい問い合わせではありません。\n");
+                sb.append("選択された注文について処理を続行してください。\n");
             }
         }
 
-        sb.append("問い合わせ: ")
-        .append(request.question());
-
+        sb.append("問い合わせ: ").append(request.question());
         return sb.toString();
     }
-
-
-
 
     private BedrockClient.ConverseTurn converseWithTimeout(
             List<Message> messages, long requestDeadlineNanos) {
