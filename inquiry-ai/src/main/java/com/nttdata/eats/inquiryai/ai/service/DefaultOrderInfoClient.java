@@ -41,7 +41,10 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
 
     public DefaultOrderInfoClient(@Value("${ORDER_INFO_BASE_URL:http://localhost:8080}") String orderInfoBaseUrl) {
         this.orderInfoBaseUrl = stripTrailingSlash(orderInfoBaseUrl);
-        this.httpClient = HttpClient.newBuilder().connectTimeout(ORDER_INFO_TIMEOUT).build();
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(ORDER_INFO_TIMEOUT)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
         this.objectMapper = new ObjectMapper();
         this.recentOrderNormalizer = new RecentOrderNormalizer();
     }
@@ -53,7 +56,7 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
             return error("注文一覧を取得できませんでした。");
         }
         List<Document> results = recentOrderNormalizer.normalizeAndLimit(orders, limit).stream()
-            .map(this::normalizeDateTimesToJst)
+                .map(this::normalizeDateTimesToJst)
                 .map(this::toDocument)
                 .toList();
         return Document.fromMap(Map.of("orders", Document.fromList(results)));
@@ -62,15 +65,16 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
     @Override
     public Document getOrderStatus(String orderId, String authorizationHeader) {
         JsonNode orders = getJson("/api/orders", authorizationHeader);
-        if (orders.isArray()) {
-            for (JsonNode order : orders) {
-                if (order.path("orderId").isTextual()
-                        && orderId.equals(order.path("orderId").asText())) {
-                    return toDocument(normalizeDateTimesToJst(order));
-                }
+        if (!orders.isArray()) {
+            return error("注文詳細を取得できませんでした。");
+        }
+        for (JsonNode order : orders) {
+            if (order.path("orderId").isTextual()
+                    && orderId.equals(order.path("orderId").asText())) {
+                return toDocument(normalizeDateTimesToJst(order));
             }
         }
-        return toDocument(objectMapper.createObjectNode());
+        return error("対象の注文が見つかりませんでした。");
     }
 
     private JsonNode getJson(String path, String authorizationHeader) {
@@ -92,6 +96,7 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
             return objectMapper.readTree(response.body());
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
+            log.warn("event=order_info_tool_interrupted path={}", path);
             return objectMapper.createObjectNode();
         } catch (Exception exception) {
             log.warn("event=order_info_tool_exception path={}", path, exception);
@@ -134,7 +139,7 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
                 JsonNode value = entry.getValue();
                 if (DATE_TIME_FIELDS.contains(entry.getKey()) && value.isTextual()) {
                     ((com.fasterxml.jackson.databind.node.ObjectNode) node)
-                        .put(entry.getKey(), toJstDateTime(value.asText()));
+                            .put(entry.getKey(), toJstDateTime(value.asText()));
                 } else {
                     normalizeDateTimeFields(value);
                 }
@@ -150,7 +155,7 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
         } catch (DateTimeParseException ignored) {
             try {
                 return LocalDateTime.parse(value).atOffset(ZoneOffset.UTC)
-                    .atZoneSameInstant(JST).toOffsetDateTime().toString();
+                        .atZoneSameInstant(JST).toOffsetDateTime().toString();
             } catch (DateTimeParseException invalidDateTime) {
                 return value;
             }
@@ -169,5 +174,4 @@ public class DefaultOrderInfoClient implements OrderInfoClient {
         }
         return baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
     }
-
 }
